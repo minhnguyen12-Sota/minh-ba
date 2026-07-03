@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build release structure
+        id: build
+        run: |
+          VERSION=${GITHUB_REF#refs/tags/}
+          BUILD_DIR="/tmp/ba-kit-release"
+
+          mkdir -p "$BUILD_DIR/.claude/skills"
+          mkdir -p "$BUILD_DIR/.claude/agents"
+          mkdir -p "$BUILD_DIR/.claude/rules"
+          mkdir -p "$BUILD_DIR/.claude/templates"
+          mkdir -p "$BUILD_DIR/.claude/hooks"
+          mkdir -p "$BUILD_DIR/ba-kit/core"
+          mkdir -p "$BUILD_DIR/ba-kit/scripts"
+          mkdir -p "$BUILD_DIR/ba-kit/docs"
+          mkdir -p "$BUILD_DIR/.local/bin"
+
+          for dir in skills agents rules templates; do
+            [ -d "$dir" ] && cp -R "$dir"/. "$BUILD_DIR/.claude/$dir/"
+          done
+          cp scripts/hooks/*.sh "$BUILD_DIR/.claude/hooks/" 2>/dev/null || true
+          for dir in core scripts docs; do
+            [ -d "$dir" ] && cp -R "$dir"/. "$BUILD_DIR/ba-kit/$dir/"
+          done
+          cp scripts/ba-kit "$BUILD_DIR/.local/bin/ba-kit" 2>/dev/null || true
+
+          # Clean duplicates: hooks already in .claude/hooks/, ba-kit already in .local/bin/
+          rm -rf "$BUILD_DIR/ba-kit/scripts/hooks"       2>/dev/null || true
+          rm -f  "$BUILD_DIR/ba-kit/scripts/ba-kit"       2>/dev/null || true
+          # Clean dev-only files from release
+          rm -rf "$BUILD_DIR/ba-kit/scripts/__pycache__"  2>/dev/null || true
+          rm -rf "$BUILD_DIR/ba-kit/docs/.DS_Store"       2>/dev/null || true
+
+          cat > "$BUILD_DIR/manifest.json" << EOF
+          {
+            "name": "ba-kit",
+            "version": "${VERSION}",
+            "min_cli_version": "1.0.0",
+            "release_date": "$(date +%Y-%m-%d)"
+          }
+          EOF
+
+          cd "$BUILD_DIR"
+          find . -type f ! -name 'release-manifest.json' -exec sha256sum {} \; | sort -k2 > /tmp/hashes.txt
+          python3 -c "
+          import json
+          m = {}
+          for line in open('/tmp/hashes.txt'):
+              h, f = line.strip().split('  ', 1)
+              m[f] = h
+          json.dump(m, open('release-manifest.json', 'w'), indent=2)
+          "
+
+          ARCHIVE="ba-kit-${VERSION}.tar.gz"
+          tar -czf "/tmp/${ARCHIVE}" .
+          sha256sum "/tmp/${ARCHIVE}" | cut -d' ' -f1 > "/tmp/${ARCHIVE}.sha256"
+
+          echo "archive=/tmp/${ARCHIVE}" >> $GITHUB_OUTPUT
+
+      - name: Generate release notes
+        id: notes
+        run: |
+          PREVIOUS_TAG=$(git tag --sort=-creatordate | grep -A1 "${VERSION}" | tail -1)
+          if [ -z "$PREVIOUS_TAG" ] || [ "$PREVIOUS_TAG" = "$VERSION" ]; then
+            echo "notes<<EOF" >> $GITHUB_OUTPUT
+            git log --oneline --no-merges >> $GITHUB_OUTPUT
+            echo "EOF" >> $GITHUB_OUTPUT
+          else
+            echo "notes<<EOF" >> $GITHUB_OUTPUT
+            echo "## Changes since \`${PREVIOUS_TAG}\`" >> $GITHUB_OUTPUT
+            echo "" >> $GITHUB_OUTPUT
+            git log --oneline --no-merges "${PREVIOUS_TAG}..HEAD" >> $GITHUB_OUTPUT
+            echo "EOF" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "${{ github.ref_name }}"
+          body: "${{ steps.notes.outputs.notes }}"
+          files: |
+            /tmp/ba-kit-*.tar.gz
+            /tmp/ba-kit-*.tar.gz.sha256
+          fail_on_unmatched_files: true
